@@ -1,0 +1,50 @@
+{
+  "_doc": "Registro do ambiente externo: lsernau/grh-lean@72fead1 (grh-compact; Lean v4.35.0, Mathlib 56a00585) + módulos ATK Exact/RHBridge/RHExplosion copiados sem mudança. A prova é de Levent Alpöge, com Claude; o texto Lean é da Anthropic (Apache 2.0). Não é autoria ATK. Os certificados ficam em ATK/RHCertificate.lean, compilado nesse ambiente.",
+  "problem": "Riemann (ambiente externo: prova de Alpöge, edição compacta)",
+  "imports": [
+    "ATK.RHCertificate"
+  ],
+  "main_claim": "RH",
+  "targets": {
+    "RH": "RiemannHypothesis",
+    "¬RH": "¬ RiemannHypothesis",
+    "H da ponte": "ATK.RHBridge.NoZerosRightOfHalf",
+    "sem explosão": "IsEmpty ATK.RHExplosion.OffLineZero"
+  },
+  "negations": {
+    "RH": "¬RH"
+  },
+  "closures": [
+    {
+      "claim": "RH",
+      "decl": "ATK.RHExternal.atk_rh_certified",
+      "via": "riemannHypothesis (Alpöge, com Claude; lsernau/grh-lean@72fead1, grh-compact)"
+    },
+    {
+      "claim": "H da ponte",
+      "decl": "ATK.RHExternal.atk_noZerosRightOfHalf",
+      "via": "noZerosRightOfHalf_of_rh riemannHypothesis"
+    },
+    {
+      "claim": "sem explosão",
+      "decl": "ATK.RHExternal.atk_no_offLineZero",
+      "via": "rh_iff_no_explosion.mp riemannHypothesis"
+    }
+  ],
+  "bridges": [
+    {
+      "claim": "RH",
+      "decl": "ATK.RHBridge.rh_of_noZerosRightOfHalf",
+      "hypothesis": "ATK.RHBridge.NoZerosRightOfHalf",
+      "status": "provada (Alpöge, com Claude)"
+    }
+  ],
+  "explosions": [
+    {
+      "claim": "¬RH",
+      "decl": "ATK.RHExplosion.explosion_refutes",
+      "hypothesis": "ATK.RHExplosion.OffLineZero",
+      "status": "vazia: IsEmpty OffLineZero"
+    }
+  ]
+}

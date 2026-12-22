@@ -1,0 +1,252 @@
+name: Auditoria — prova externa de RH (Alpöge, com Claude; edição compacta)
+
+# Compila no kernel do Lean, no ambiente DELES (Lean v4.35.0, Mathlib 56a00585), a edição compacta
+# `grh-compact` de lsernau/grh-lean (texto Lean escrito por Claude para a Anthropic, a partir da prova
+# de Levent Alpöge). Audita os axiomas de `riemannHypothesis` e, no mesmo ambiente, compila o
+# certificado ATK `ATK.RHExternal.atk_rh_certified : ATK.Exact.RH`. Depois roda a linha de
+# fechamento (CLOSED_MATH calculado, com controles).
+#
+# O build é longo (1–2 h em 12 núcleos, segundo o README deles). Num runner gratuito de 4 núcleos ele
+# é dividido em etapas encadeadas: cada etapa retoma o build salvo em cache pela anterior.
+# Resultado neutro: se houver erro, sorry ou axioma extra, aparece aqui; se não houver, também.
+
+on:
+  push:
+    branches:
+      - 'audit/rh-external-*'
+    paths:
+      - '.github/workflows/audit-alpoge-external.yml'
+      - 'audit/external-rh/**'
+      - 'audit/lean/closure/registry_external.json'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "commit de lsernau/grh-lean"
+        default: "72fead102f663d5c7a407964a13dc0cf9d977207"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref || '72fead102f663d5c7a407964a13dc0cf9d977207' }}
+  EXT: ext/grh-compact
+
+jobs:
+  stage1:
+    name: Build etapa 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps: &stage
+      - uses: actions/checkout@v4
+      - name: Liberar disco e criar swap
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo swapoff -a || true
+          sudo fallocate -l 20G /mnt/atk-swap && sudo chmod 600 /mnt/atk-swap && sudo mkswap /mnt/atk-swap && sudo swapon /mnt/atk-swap || true
+          nproc; free -g; df -h / /mnt
+      - name: Clonar lsernau/grh-lean (commit fixado)
+        shell: bash
+        run: |
+          git clone https://github.com/lsernau/grh-lean ext
+          git -C ext checkout --detach "$REF"
+          {
+            git -C ext log -1 --format='%H %cd %s'
+            cat "$EXT/lean-toolchain"
+            grep -A1 '"url": "https://github.com/leanprover-community/mathlib4"' -m1 "$EXT/lake-manifest.json" || true
+            (cd "$EXT" && sha256sum src/Statements.lean src/Main.lean lakefile.toml lake-manifest.json)
+            echo "arquivos .lean em src: $(find "$EXT/src" -name '*.lean' | wc -l)"
+            echo "linhas em src: $(find "$EXT/src" -name '*.lean' -exec cat {} + | wc -l)"
+            echo "sorry (fora de comentário, aproximado): $(grep -rnw 'sorry' "$EXT/src" | grep -v -- '--' | wc -l)"
+            echo "declarações axiom: $(grep -rnE '^\s*(private |protected |noncomputable )*axiom ' "$EXT/src" | wc -l)"
+            echo "native_decide/implemented_by/extern: $(grep -rnE 'native_decide|implemented_by|@\[extern' "$EXT/src" | wc -l)"
+          } | tee ext_commit.txt
+      - name: Instalar elan
+        shell: bash
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          bash elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Restaurar build anterior
+        uses: actions/cache/restore@v4
+        with:
+          path: ext/grh-compact/.lake/build
+          key: grh-compact-build-${{ env.REF }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            grh-compact-build-${{ env.REF }}-
+      - name: Mathlib (cache oficial)
+        working-directory: ext/grh-compact
+        shell: bash
+        run: |
+          lean --version
+          lake exe cache get 2>&1 | tail -n 5
+      - name: Compilar (retomável)
+        id: build
+        working-directory: ext/grh-compact
+        shell: bash
+        run: |
+          if [ -f .lake/build/ATK_GRH_DONE ]; then
+            echo "done=1" >> "$GITHUB_OUTPUT"; echo "::notice title=Build::já completo em etapa anterior"; exit 0
+          fi
+          ulimit -s unlimited || true
+          set +e
+          timeout 300m lake build Main > build.log 2>&1
+          code=$?
+          set -e
+          tail -n 40 build.log
+          prog=$(grep -oE '\[[0-9]+/[0-9]+\]' build.log | tail -n 1)
+          if [ "$code" = "0" ]; then
+            touch .lake/build/ATK_GRH_DONE
+            echo "done=1" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Build ${{ github.job }}::lake build Main terminou sem erro ($prog)"
+          else
+            echo "done=0" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Build ${{ github.job }}::parou com código $code em $prog (timeout = 124); a próxima etapa retoma"
+            grep -E 'error' build.log | head -n 8 | sed 's/^/::warning title=build.log::/' || true
+          fi
+      - name: Salvar build
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ext/grh-compact/.lake/build
+          key: grh-compact-build-${{ env.REF }}-${{ github.run_id }}-${{ github.job }}-${{ github.run_attempt }}
+
+  stage2:
+    name: Build etapa 2
+    needs: stage1
+    if: needs.stage1.outputs.done != '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps: *stage
+
+  stage3:
+    name: Build etapa 3
+    needs: stage2
+    if: always() && needs.stage2.result == 'success' && needs.stage2.outputs.done != '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps: *stage
+
+  stage4:
+    name: Build etapa 4
+    needs: stage3
+    if: always() && needs.stage3.result == 'success' && needs.stage3.outputs.done != '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    steps: *stage
+
+  certify:
+    name: Axiomas + certificado ATK + linha de fechamento
+    needs: [stage1, stage2, stage3, stage4]
+    if: always() && needs.stage1.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Liberar disco e criar swap
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo swapoff -a || true
+          sudo fallocate -l 20G /mnt/atk-swap && sudo chmod 600 /mnt/atk-swap && sudo mkswap /mnt/atk-swap && sudo swapon /mnt/atk-swap || true
+      - name: Clonar lsernau/grh-lean (commit fixado)
+        shell: bash
+        run: |
+          git clone https://github.com/lsernau/grh-lean ext
+          git -C ext checkout --detach "$REF"
+          git -C ext log -1 --format='%H %cd %s' | tee ext_commit.txt
+      - name: Instalar elan
+        shell: bash
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          bash elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Restaurar build
+        uses: actions/cache/restore@v4
+        with:
+          path: ext/grh-compact/.lake/build
+          key: grh-compact-build-${{ env.REF }}-${{ github.run_id }}-certify
+          restore-keys: |
+            grh-compact-build-${{ env.REF }}-
+      - name: Mathlib (cache oficial)
+        working-directory: ext/grh-compact
+        shell: bash
+        run: lake exe cache get 2>&1 | tail -n 5
+      - name: Completar build (no-op se já completo)
+        working-directory: ext/grh-compact
+        shell: bash
+        run: |
+          ulimit -s unlimited || true
+          set -o pipefail
+          timeout 300m lake build Main 2>&1 | tail -n 60
+          echo "::notice title=lake build Main::sem erro"
+      - name: Axiomas dos cinco teoremas deles
+        working-directory: ext/grh-compact
+        shell: bash
+        run: |
+          { cat scripts/PrintAxioms.lean; echo '#check (riemannHypothesis : RiemannHypothesis)'; } > AuditAxioms.lean
+          lake env lean AuditAxioms.lean 2>&1 | tee ../../their_axioms.log
+          python3 - <<'PY'
+          import re, sys
+          t = open("../../their_axioms.log").read()
+          ok = True
+          for n in ["riemannHypothesis", "riemannZeta_eq_zero_re", "LFunction_ne_zero_of_half_lt_re",
+                    "LFunction_eq_zero_re", "LFunction_eq_zero_re_of_isPrimitive"]:
+              m = re.search(rf"'{n}' depends on axioms: \[([^\]]*)\]", t, re.S)
+              ax = sorted(a.strip() for a in m.group(1).replace("\n", " ").split(",")) if m else None
+              good = ax is not None and set(ax) <= {"propext", "Classical.choice", "Quot.sound"}
+              ok &= good
+              print(f"::notice title={n}::{'OK' if good else 'FALHOU'} axiomas={ax}")
+          sys.exit(0 if ok else 1)
+          PY
+      - name: Certificado ATK no mesmo ambiente
+        id: cert
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p "$EXT/src/ATK"
+          cp audit/lean/ATK/BealDescent.lean audit/lean/ATK/Exact.lean audit/lean/ATK/RHBridge.lean audit/lean/ATK/RHExplosion.lean "$EXT/src/ATK/"
+          cp audit/external-rh/RHCertificate.lean "$EXT/src/ATK/RHCertificate.lean"
+          printf '\n[[lean_lib]]\nname = "ATK"\nglobs = ["ATK.+"]\nleanOptions = { autoImplicit = true, relaxedAutoImplicit = true }\n' >> "$EXT/lakefile.toml"
+          (cd "$EXT" && sha256sum src/ATK/*.lean) | tee atk_sources.txt
+          cd "$EXT"
+          set +e
+          lake build ATK.RHCertificate 2>&1 | tee ../../certificate_build.log | tail -n 80
+          lake env lean src/ATK/RHCertificate.lean 2>&1 | tee ../../certificate.log
+          set -e
+          ok=0
+          for n in atk_rh_certified atk_rh_mathlib atk_rh_explicit atk_noZerosRightOfHalf atk_no_offLineZero atk_not_not_rh; do
+            if grep -q "'ATK.RHExternal.$n' depends on axioms: \[propext, Classical.choice, Quot.sound\]" ../../certificate.log; then
+              echo "::notice title=ATK.RHExternal.$n::OK — kernel aceitou, axiomas padrão"
+            else
+              echo "::warning title=ATK.RHExternal.$n::não certificado (ver certificate.log)"
+              ok=1
+            fi
+          done
+          grep -n "error" ../../certificate_build.log ../../certificate.log | head -n 10 | sed 's/^/::warning title=certificate::/' || true
+          exit $ok
+      - name: Linha de fechamento — CLOSED_MATH calculado pelo kernel (ambiente externo)
+        shell: bash
+        run: |
+          python3 audit/lean/scripts/closure_gate.py --root "$EXT" --registry audit/lean/closure/registry_external.json --reports "$EXT/reports"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-alpoge-external
+          path: |
+            ext/grh-compact/reports/
+            ext/grh-compact/build.log
+            ext_commit.txt
+            their_axioms.log
+            atk_sources.txt
+            certificate_build.log
+            certificate.log
